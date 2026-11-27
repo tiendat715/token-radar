@@ -4,8 +4,37 @@
 
 # TOKEN RADAR
 
-Token launch radar for the make.fun bounty [token-radar-01](https://make.fun/bounty/token-radar-01). Reads a sealed DefiLlama snapshot, finds the protocols that still record no token (and are not a wrapped or staked product of one that trades), values each launch from the snapshot's own tokenised peers, and renders a static dashboard with a farm plan for every protocol on the board.
+TOKEN RADAR is a zero-dependency Node 22 program that reads a sealed
+DefiLlama snapshot, finds protocols that record no token and are not
+wrapped, staked or bridged representations of a traded asset, and ranks
+them by implied launch value. Each ranked row carries an estimated
+community pool and a concrete farm plan, so a reader can see both what a
+launch might be worth and what to do before it happens.
 
-Run: `node --experimental-strip-types main.ts` (Node 22+, zero dependencies). See DOSSIER.md in the staging pack for methodology and verification results.
+Valuation uses the snapshot's own tokenised peers: for every category the
+program takes the median market-cap to TVL multiple, shrinks thin
+categories toward the global median, applies the result to TVL, and
+adjusts by seven-day TVL momentum clamped to a sensible band. The
+snapshot's own watchlist is always included in full.
 
-MIT licensed.
+## Run
+
+```sh
+node --experimental-strip-types main.ts
+```
+
+Inputs are searched in a fixed order (SNAPSHOT_PATH, MAKEFUN_INPUT_DIR,
+./input, ./snapshot.json, ./data, ../snapshot.json, /input, and a local
+dev-data copy). Outputs land in MAKEFUN_OUTPUT_DIR or the current
+directory: board.json, a self-contained dashboard under dashboard/,
+three deterministic screenshots under screenshots/, and dossier.json
+built with the vendored make.fun dossier library.
+
+## Bounty
+
+Built for the make.fun token-radar-01 bounty:
+https://make.fun/bounty/token-radar-01
+
+## License
+
+MIT — see LICENSE.
