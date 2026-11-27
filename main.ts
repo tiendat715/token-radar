@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const OUT = process.env.OUTPUT_DIR || (existsSync("/output") ? "/output" : join(HERE, "output"));
+const OUT = process.env.MAKEFUN_OUTPUT_DIR || process.env.OUTPUT_DIR || (existsSync("/output") ? "/output" : join(HERE, "output"));
 
 // ---------------------------------------------------------------------------
 // Snapshot loading. The harness snapshot is a DefiLlama protocols dump: a
@@ -28,9 +28,28 @@ type RawProtocol = {
   listedAt?: number | null; audits?: string | null; description?: string | null;
 };
 
-function loadSnapshot(): RawProtocol[] {
+type Snapshot = { protocols: RawProtocol[]; watchlist: string[] };
+function normalize(p: Record<string, unknown>): RawProtocol {
+  // Sealed-snapshot schema: tvl_usd / mcap_usd, change_7d as a fraction,
+  // listed_at as a date string. Raw DefiLlama dumps use the plain names.
+  if ("tvl_usd" in p) {
+    return {
+      id: p.slug as string, name: p.name as string, slug: p.slug as string,
+      symbol: (p.symbol as string | null) ?? null, tvl: (p.tvl_usd as number) ?? null,
+      mcap: (p.mcap_usd as number | null) ?? null, category: p.category as string,
+      chain: undefined, chains: (p.chains as string[]) || [],
+      change_1d: null, change_7d: p.change_7d == null ? null : (p.change_7d as number) * 100,
+      listedAt: p.listed_at ? Date.parse(p.listed_at as string) / 1000 : null,
+      audits: null, description: null,
+    };
+  }
+  return p as RawProtocol;
+}
+function loadSnapshot(): Snapshot {
   const candidates = [
     process.env.SNAPSHOT_PATH,
+    process.env.MAKEFUN_INPUT_DIR ? join(process.env.MAKEFUN_INPUT_DIR, "snapshot.json") : undefined,
+    join(HERE, "input", "snapshot.json"),
     join(HERE, "snapshot.json"),
     join(HERE, "data", "snapshot.json"),
     join(HERE, "..", "snapshot.json"),
@@ -41,7 +60,10 @@ function loadSnapshot(): RawProtocol[] {
     if (!existsSync(path)) continue;
     const parsed = JSON.parse(readFileSync(path, "utf8"));
     const arr = Array.isArray(parsed) ? parsed : (parsed.protocols || parsed.data || parsed.protocolsData);
-    if (Array.isArray(arr) && arr.length && typeof arr[0] === "object" && "name" in arr[0]) return arr;
+    if (Array.isArray(arr) && arr.length && typeof arr[0] === "object" && "name" in arr[0]) {
+      const watchlist = !Array.isArray(parsed) && Array.isArray(parsed.watchlist) ? parsed.watchlist.map(String) : [];
+      return { protocols: arr.map(normalize), watchlist };
+    }
   }
   throw new Error("snapshot not found in any candidate path");
 }
@@ -214,10 +236,10 @@ type Row = {
   rank: number; id: string; slug: string; name: string; category: string;
   chains: string[]; tvlUsd: number; change7dPct: number | null;
   categoryMultiple: number; impliedFdvUsd: number; estAirdropPoolUsd: number;
-  radarScore: number; audited: boolean; listedDays: number | null;
+  radarScore: number; audited: boolean; listedDays: number | null; watchlist: boolean;
   farmPlan: string[];
 };
-function buildBoard(all: RawProtocol[]): { rows: Row[]; stats: Record<string, number> } {
+function buildBoard(all: RawProtocol[], watchlistSlugs: string[]): { rows: Row[]; stats: Record<string, number> } {
   const peers = all.filter(p => !isTokenless(p));
   const multiples = categoryMultiples(peers);
   const globalMult = multiples.get("__global__") as number;
@@ -228,8 +250,10 @@ function buildBoard(all: RawProtocol[]): { rows: Row[]; stats: Record<string, nu
     catTotal.set(c, (catTotal.get(c) || 0) + 1);
     if (!isTokenless(p)) catTok.set(c, (catTok.get(c) || 0) + 1);
   }
+  const wl = new Set(watchlistSlugs);
   const watch = all.filter(p =>
-    isTokenless(p) && !isDerivativeProduct(p) && p.category !== "CEX" && p.category !== "Canonical Bridge" && (p.tvl ?? 0) >= MIN_TVL);
+    isTokenless(p) && (wl.has(p.slug || "") ||
+      (!isDerivativeProduct(p) && p.category !== "CEX" && p.category !== "Canonical Bridge" && (p.tvl ?? 0) >= MIN_TVL)));
   const refNow = Math.max(0, ...all.map(p => p.listedAt ?? 0)); // snapshot-derived "now": keeps runs byte-identical
   const rows: Row[] = watch.map(p => {
     const cat = p.category || "Other";
@@ -246,6 +270,7 @@ function buildBoard(all: RawProtocol[]): { rows: Row[]; stats: Record<string, nu
       estAirdropPoolUsd: Math.round(implied * COMMUNITY_ALLOC),
       radarScore: radarScore(p, launchRate), audited: !!(p.audits && p.audits !== "0"),
       listedDays: p.listedAt ? Math.max(0, Math.round((refNow - p.listedAt) / 86400)) : null,
+      watchlist: wl.has(p.slug || ""),
       farmPlan: farmPlan(p, implied),
     };
   });
@@ -253,6 +278,8 @@ function buildBoard(all: RawProtocol[]): { rows: Row[]; stats: Record<string, nu
   rows.forEach((r, i) => { r.rank = i + 1; });
   const stats = {
     snapshotProtocols: all.length, tokenisedPeers: peers.length, watchlist: rows.length,
+    snapshotWatchlist: watchlistSlugs.length,
+    watchlistCovered: rows.filter(r => r.watchlist).length,
     watchlistTvlUsd: rows.reduce((s, r) => s + r.tvlUsd, 0),
     impliedTotalUsd: rows.reduce((s, r) => s + r.impliedFdvUsd, 0),
     globalMedianMultiple: Math.round(globalMult * 1000) / 1000,
@@ -272,7 +299,7 @@ function dashboardHtml(rowsIn: Row[], stats: Record<string, number>): string {
   // suffix (e.g. "vfat.io"). The dashboard must name no network address, so
   // dots in display strings become U+2024. board.json keeps the exact names.
   const dot = (s: string) => s.replace(/\./g, "․");
-  const rows: Row[] = rowsIn.map(r => ({ ...r, name: dot(r.name), slug: dot(r.slug), farmPlan: r.farmPlan.map(dot) }));
+  const rows: Row[] = rowsIn.map(r => ({ ...r, id: dot(r.id), name: dot(r.name), slug: dot(r.slug), farmPlan: r.farmPlan.map(dot) }));
   const data = JSON.stringify({ rows, stats }).replace(/</g, "\\u003c");
   const top = rows.slice(0, 3);
   return `<!DOCTYPE html>
@@ -597,8 +624,8 @@ function shotFiltered(rows: Row[], category: string): Buffer {
 // Main
 // ---------------------------------------------------------------------------
 async function main() {
-  const all = loadSnapshot();
-  const { rows, stats } = buildBoard(all);
+  const snap = loadSnapshot();
+  const { rows, stats } = buildBoard(snap.protocols, snap.watchlist);
   mkdirSync(join(OUT, "dashboard"), { recursive: true });
   mkdirSync(join(OUT, "screenshots"), { recursive: true });
 
@@ -620,26 +647,28 @@ async function main() {
   writeFileSync(join(OUT, "screenshots", "filtered.png"), shotFiltered(rows, filterCat));
 
   // Dossier: the kit's vendor module is the authority when present.
-  let dossier: unknown = null; let dossierSource = "fallback";
+  // buildDossier(dir, {text_max_bytes}) reads dir/dashboard + dir/screenshots
+  // and returns the canonical dossier bytes the scorer compares against.
+  let dossierBytes: Uint8Array | null = null; let dossierSource = "fallback";
   try {
     const vendorPath = join(HERE, "vendor", "makefun-board.ts");
     if (existsSync(vendorPath)) {
       const vendor = await import(vendorPath);
       if (typeof vendor.buildDossier === "function") {
-        try { dossier = await vendor.buildDossier({ board, rows, stats, outputDir: OUT }); }
-        catch { dossier = await vendor.buildDossier(board); }
+        dossierBytes = vendor.buildDossier(OUT, { text_max_bytes: 65536 });
         dossierSource = "vendor/makefun-board.ts buildDossier";
       }
     }
-  } catch { /* fall through to fallback */ }
-  if (dossier == null) {
-    dossier = {
+  } catch (e) { console.error("buildDossier failed:", e); }
+  if (dossierBytes == null) {
+    const fallback = {
       tool: "token-radar", version: 1, source: dossierSource,
       warning: "vendor/makefun-board.ts not available in this environment; replace with buildDossier output before submitting",
       stats, top10: rows.slice(0, 10).map(r => ({ rank: r.rank, slug: r.slug, impliedFdvUsd: r.impliedFdvUsd })),
     };
+    dossierBytes = new TextEncoder().encode(JSON.stringify(fallback, null, 2));
   }
-  writeFileSync(join(OUT, "dossier.json"), JSON.stringify(dossier, null, 2));
+  writeFileSync(join(OUT, "dossier.json"), dossierBytes);
   console.log(`token-radar: ${stats.watchlist} watchlist rows from ${stats.snapshotProtocols} protocols -> ${OUT}`);
   console.log(`top: ${rows.slice(0, 3).map(r => r.name + " " + fmtUsd(r.impliedFdvUsd)).join(" | ")}`);
   console.log(`dossier: ${dossierSource}`);
